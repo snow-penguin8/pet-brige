@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+    <title>Питомец онлайн</title>
+    <script src="https://cdn.jsdelivr.net/npm/livekit-client/dist/livekit-client.umd.min.js"></script>
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+        body { 
+            margin: 0; 
+            background: #111; 
+            color: #fff; 
+            font-family: sans-serif; 
+            overflow: auto; 
+            touch-action: manipulation;
+        }
+        video {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+            object-fit: contain;
+            background: #333;
+            cursor: crosshair;
+        }
+        #status {
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            padding: 10px;
+            font-size: 14px;
+            text-align: center;
+            white-space: pre-wrap;
+            word-break: break-all;
+            background: rgba(0,0,0,0.6);
+            pointer-events: none;
+            z-index: 10;
+        }
+        #status.error { color: #ff6666; }
+
+        /* ===== ВИТРУАЛЬНЫЙ ДЖОЙСТИК ===== */
+        #joystick-container {
+            position: fixed;
+            bottom: 30px;
+            left: 30px;
+            width: 140px;
+            height: 140px;
+            background: rgba(30, 50, 68, 0.85);
+            border: 4px solid #3399cc;
+            border-radius: 50%;
+            touch-action: none; /* Захватываем тач только на самом джойстике */
+            z-index: 99;
+            box-shadow: 0 0 15px rgba(0, 0, 0, 0.5);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            -webkit-user-select: none;
+            user-select: none;
+        }
+
+        #joystick-handle {
+            position: absolute;
+            width: 46px;
+            height: 46px;
+            background: radial-gradient(circle, #55bbff 0%, #2288cc 100%);
+            border: 3px solid #66ccff;
+            border-radius: 50%;
+            box-shadow: 0 0 10px rgba(51, 153, 204, 0.8);
+            pointer-events: none;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transform: translate(0px, 0px);
+            will-change: transform;
+        }
+
+        #joystick-handle::before {
+            content: "";
+            width: 20px;
+            height: 20px;
+            background-image: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><path d="M12 2L8 6h3v4H7V7L3 11l4 4v-3h4v4H8l4 4 4-4h-3v-4h4v3l4-4-4-4v3h-4V6h3l-4-4z"/></svg>');
+            background-size: contain;
+            background-repeat: no-repeat;
+            background-position: center;
+            opacity: 0.9;
+        }
+    </style>
+</head>
+<body>
+    <video id="screen" autoplay playsinline muted></video>
+    <div id="status">Загрузка...</div>
+
+    <div id="joystick-container">
+        <div id="joystick-handle"></div>
+    </div>
+
+    <script>
+        const statusEl = document.getElementById('status');
+        const FETCH_HEADERS = { "ngrok-skip-browser-warning": "true" };
+        let activeRoom = null;
+
+        function setStatus(text, isError = false) {
+            statusEl.textContent = text;
+            statusEl.className = isError ? 'error' : '';
+        }
+
+        window.addEventListener('error', (e) => {
+            setStatus('Ошибка: ' + e.message, true);
+        });
+
+        function attachVideoTrack(track) {
+            const videoEl = document.getElementById('screen');
+            track.attach(videoEl);
+            setStatus('Трек получен, жду метаданные...');
+
+            const timeout = setTimeout(() => {
+                setStatus('Видео не пришло за 8 сек', true);
+            }, 8000);
+
+            videoEl.addEventListener('loadedmetadata', () => {
+                clearTimeout(timeout);
+                videoEl.play().then(() => {
+                    setTimeout(() => setStatus(''), 1000);
+                }).catch(() => {
+                    setStatus('Нажми на экран, чтобы запустить видео', true);
+                    document.body.addEventListener('click', () => videoEl.play(), { once: true });
+                });
+            }, { once: true });
+        }
+
+        async function main() {
+            if (typeof LivekitClient === 'undefined') {
+                setStatus('Не удалось загрузить LiveKit SDK', true);
+                return;
+            }
+
+            try {
+                setStatus('Проверяю доступность...');
+
+                const statusResp = await fetch('/status', {
+                    headers: FETCH_HEADERS,
+                    signal: AbortSignal.timeout(4000)
+                });
+                const statusData = await statusResp.json();
+
+                if (!statusData.online) {
+                    setStatus('НЕ В СЕТИ 😴', true);
+                    setTimeout(() => location.reload(), 5000);
+                    return;
+                }
+
+                setStatus('Получаю токен...');
+                const identity = 'friend-' + Math.floor(Math.random() * 10000);
+                const tokenResp = await fetch('/token?identity=' + identity, { headers: FETCH_HEADERS });
+
+                if (!tokenResp.ok) {
+                    setStatus('Ошибка токен-сервера: ' + tokenResp.status, true);
+                    return;
+                }
+
+                const { token, url } = await tokenResp.json();
+                setStatus('Подключаюсь к комнате...');
+
+                const room = new LivekitClient.Room({
+                    adaptiveStream: false,
+                    dynacast: false
+                });
+
+                room.on(LivekitClient.RoomEvent.Disconnected, () => {
+                    setStatus('Отключено от комнаты', true);
+                });
+
+                room.on(LivekitClient.RoomEvent.TrackSubscribed, (track) => {
+                    if (track.kind === 'video') attachVideoTrack(track);
+                });
+
+                room.on(LivekitClient.RoomEvent.TrackPublished, (publication) => {
+                    if (publication.kind === 'video' && !publication.isSubscribed) {
+                        publication.setSubscribed(true);
+                    }
+                });
+
+                await room.connect(url, token);
+                activeRoom = room;
+                setStatus('Подключено! Жду видео...');
+
+                window.addEventListener('keydown', (e) => {
+                    const keyMap = { 'ArrowUp': 'up', 'ArrowDown': 'down', 'ArrowLeft': 'left', 'ArrowRight': 'right' };
+                    if (keyMap[e.key]) sendCommand({ type: 'move', direction: keyMap[e.key] });
+                });
+
+                window.addEventListener('keyup', (e) => {
+                    const keyMap = { 'ArrowUp': 'up', 'ArrowDown': 'down', 'ArrowLeft': 'left', 'ArrowRight': 'right' };
+                    if (keyMap[e.key]) sendCommand({ type: 'stop_move', direction: keyMap[e.key] });
+                });
+
+            } catch (err) {
+                setStatus('Ошибка подключения: ' + err.message, true);
+            }
+        }
+
+        function sendCommand(data) {
+            if (activeRoom && activeRoom.localParticipant) {
+                const encoder = new TextEncoder();
+                activeRoom.localParticipant.publishData(
+                    encoder.encode(JSON.stringify(data)),
+                    LivekitClient.DataPacket_Kind.RELIABLE
+                );
+            }
+            fetch('/command', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', ...FETCH_HEADERS },
+                body: JSON.stringify(data)
+            }).catch(() => {});
+        }
+
+        // ===== ФИКС ДЖОЙСТИКА И ОСТАНОВКИ =====
+        const base = document.getElementById('joystick-container');
+        const handle = document.getElementById('joystick-handle');
+        const maxRadius = 45;
+        const deadZone = 12;
+        let activeTouchId = null;
+        let currentDirection = null;
+
+        function resetJoystick() {
+            handle.style.transition = 'transform 0.15s ease-out';
+            handle.style.transform = 'translate(0px, 0px)';
+
+            if (currentDirection) {
+                const lastDir = currentDirection;
+                currentDirection = null;
+                sendCommand({ type: 'stop_move', direction: lastDir });
+            }
+            activeTouchId = null;
+        }
+
+        function handleStart(e) {
+            e.preventDefault();
+            e.stopPropagation();
+
+            if (e.changedTouches) {
+                const touch = e.changedTouches[0];
+                activeTouchId = touch.identifier;
+            } else {
+                activeTouchId = 'mouse';
+            }
+            
+            handle.style.transition = 'none';
+            handleMove(e);
+        }
+
+        function handleMove(e) {
+            if (activeTouchId === null) return;
+
+            let touch = null;
+            if (e.touches || e.changedTouches) {
+                const touchesList = e.touches || e.changedTouches;
+                for (let i = 0; i < touchesList.length; i++) {
+                    if (touchesList[i].identifier === activeTouchId) {
+                        touch = touchesList[i];
+                        break;
+                    }
+                }
+            } else if (activeTouchId === 'mouse') {
+                touch = e;
+            }
+
+            if (!touch) return;
+
+            const rect = base.getBoundingClientRect();
+            const centerX = rect.left + rect.width / 2;
+            const centerY = rect.top + rect.height / 2;
+
+            let deltaX = touch.clientX - centerX;
+            let deltaY = touch.clientY - centerY;
+            const distance = Math.hypot(deltaX, deltaY);
+
+            if (distance > maxRadius) {
+                deltaX = (deltaX / distance) * maxRadius;
+                deltaY = (deltaY / distance) * maxRadius;
+            }
+
+            handle.style.transform = `translate(${deltaX}px, ${deltaY}px)`;
+
+            // Вычисление движения
+            if (distance > deadZone) {
+                let angle = Math.atan2(deltaY, deltaX) * (180 / Math.PI);
+                let newDir = '';
+
+                if (angle >= -45 && angle < 45) newDir = 'right';
+                else if (angle >= 45 && angle < 135) newDir = 'down';
+                else if (angle >= -135 && angle < -45) newDir = 'up';
+                else newDir = 'left';
+
+                if (newDir !== currentDirection) {
+                    if (currentDirection) {
+                        sendCommand({ type: 'stop_move', direction: currentDirection });
+                    }
+                    currentDirection = newDir;
+                    sendCommand({ type: 'move', direction: currentDirection });
+                }
+            } else {
+                if (currentDirection) {
+                    const lastDir = currentDirection;
+                    currentDirection = null;
+                    sendCommand({ type: 'stop_move', direction: lastDir });
+                }
+            }
+        }
+
+        function handleEnd(e) {
+            if (activeTouchId === null) return;
+
+            if (e.changedTouches) {
+                for (let i = 0; i < e.changedTouches.length; i++) {
+                    if (e.changedTouches[i].identifier === activeTouchId) {
+                        resetJoystick();
+                        break;
+                    }
+                }
+            } else {
+                resetJoystick();
+            }
+        }
+
+        base.addEventListener('touchstart', handleStart, { passive: false });
+        window.addEventListener('touchmove', handleMove, { passive: false });
+        window.addEventListener('touchend', handleEnd, { passive: false });
+        window.addEventListener('touchcancel', handleEnd, { passive: false });
+
+        base.addEventListener('mousedown', handleStart);
+        window.addEventListener('mousemove', handleMove);
+        window.addEventListener('mouseup', handleEnd);
+
+        main();
+    </script>
+</body>
+</html>
